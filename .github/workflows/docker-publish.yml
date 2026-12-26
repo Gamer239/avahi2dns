@@ -1,0 +1,138 @@
+name: Build and publish avahi2dns
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  schedule:
+    # Weekly: rebuilds so new Alpine package revisions land in :latest
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      avahi2dns_version:
+        description: 'Pin Alpine package version, e.g. 0.2.1-r1 (empty = newest)'
+        required: false
+        default: ''
+      push:
+        description: 'Push the image to GHCR (uncheck for a build-only test)'
+        type: boolean
+        required: false
+        default: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # ---------------------------------------------------------------------
+      # Resolve which avahi2dns version this build will contain.
+      # Must run before metadata-action, which needs the version as a tag.
+      # ---------------------------------------------------------------------
+      - name: Resolve avahi2dns package version
+        id: pkg
+        env:
+          PINNED: ${{ inputs.avahi2dns_version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          # Base image taken from the Dockerfile so the lookup can't drift from the build
+          base="$(awk '/^FROM[[:space:]]+alpine:/{sub(/^FROM[[:space:]]+alpine:/,""); print; exit}' Dockerfile)"
+          if [ -z "$base" ]; then
+            echo "::error::No 'FROM alpine:' line found in Dockerfile"; exit 1
+          fi
+          echo "Alpine base: $base"
+
+          if [ -n "${PINNED:-}" ]; then
+            version="$PINNED"
+            echo "Using pinned version: $version"
+          else
+            # Ask the same repository apk will use at build time.
+            # 'apk policy' prints one indented "<version>:" line per repo offering the package.
+            version="$(docker run --rm "alpine:$base" sh -c \
+              'apk update >/dev/null 2>&1; apk policy avahi2dns' \
+              | awk '/^  [^ ]/ { v=$0; sub(/^  /,"",v); sub(/:$/,"",v); print v; exit }')"
+            echo "Resolved from Alpine $base: ${version:-<none>}"
+          fi
+
+          if [ -z "$version" ]; then
+            echo "::error::Could not determine avahi2dns version"; exit 1
+          fi
+
+          base_version="${version%%-r*}"   # 0.2.1-r1 -> 0.2.1
+
+          # Version tags only from trusted refs (default branch or a git tag)
+          trusted=false
+          case "$GITHUB_REF" in
+            "refs/heads/$DEFAULT_BRANCH") trusted=true ;;
+            refs/tags/*)                  trusted=true ;;
+          esac
+
+          # latest: default branch / schedule / manual run, but never a pinned build
+          latest=$trusted
+          case "$GITHUB_REF" in
+            refs/tags/*) latest=false ;;
+          esac
+          if [ -n "${PINNED:-}" ]; then latest=false; fi
+
+          {
+            echo "version=$version"
+            echo "base_version=$base_version"
+            echo "publish_versioned=$trusted"
+            echo "publish_latest=$latest"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable=${{ steps.pkg.outputs.publish_latest }}
+            type=raw,value=${{ steps.pkg.outputs.version }},enable=${{ steps.pkg.outputs.publish_versioned }}
+            type=raw,value=${{ steps.pkg.outputs.base_version }},enable=${{ steps.pkg.outputs.publish_versioned }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
+          labels: |
+            org.opencontainers.image.title=avahi2dns
+            org.opencontainers.image.description=DNS-to-mDNS bridge for musl/Alpine
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.pkg.outputs.version }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            AVAHI2DNS_VERSION=${{ steps.pkg.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
